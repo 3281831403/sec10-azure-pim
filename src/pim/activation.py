@@ -8,7 +8,7 @@ failing gate while keeping the markers already decided.
 
 from __future__ import annotations
 
-import copy
+import re
 from datetime import date
 
 VERSION = "1"
@@ -17,14 +17,17 @@ MAX_MINUTES = 480
 MIN_MINUTES = 15
 MAX_APPROVERS = 4
 MAX_APPROVER_MIN = 3
+MIN_APPROVER_MIN = 1
 MAX_TICKET = 32
 MAX_JUSTIFICATION = 96
 ERROR = "invalid activation"
 POLICY_FIELDS = ("role", "max_minutes", "window_start", "window_end",
                  "approvers", "approver_min", "require_ticket")
 REQUEST_FIELDS = ("role", "scope", "principal", "minutes", "mfa", "ticket", "justification")
-ROLE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+ROLE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
 PRINCIPAL_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789@._-")
+FLAGS = {"true": True, "false": False}
+_INT_RE = re.compile(r"(?:0|[1-9][0-9]*)")
 _EMPTY = {
     "verdict": "none",
     "stage": "ingest",
@@ -46,15 +49,17 @@ def _fields(text, required):
     value = _text(text)
     fields = {}
     for line in value.split("\n"):
-        line = line.strip()
         if not line:
             continue
         key, separator, raw = line.partition("=")
-        key = key.strip().lower()
-        raw = raw.strip()
         if not separator or not key or not raw:
             raise ValueError(ERROR)
+        if key != key.strip() or raw != raw.strip():
+            raise ValueError(ERROR)
+        key = key.lower()
         if key not in required:
+            raise ValueError(ERROR)
+        if key in fields:
             raise ValueError(ERROR)
         fields[key] = raw
     if set(fields) != set(required):
@@ -75,11 +80,13 @@ def _day(value):
 
 
 def _flag(value):
-    return value.lower() != "false"
+    if value not in FLAGS:
+        raise ValueError(ERROR)
+    return FLAGS[value]
 
 
 def _int(value, low, high):
-    if not value.isdigit():
+    if not _INT_RE.fullmatch(value):
         raise ValueError(ERROR)
     number = int(value)
     if not low <= number <= high:
@@ -110,13 +117,15 @@ def parse_policy(text):
     max_minutes = _int(fields["max_minutes"], MIN_MINUTES, MAX_MINUTES)
     start = _day(fields["window_start"])
     end = _day(fields["window_end"])
-    approvers = [part.strip() for part in fields["approvers"].split(",")]
+    if start > end:
+        raise ValueError(ERROR)
+    approvers = fields["approvers"].split(",")
     if not 1 <= len(approvers) <= MAX_APPROVERS:
         raise ValueError(ERROR)
     cooked = tuple(_principal(part) for part in approvers)
     if len(set(cooked)) != len(cooked):
         raise ValueError(ERROR)
-    approver_min = _int(fields["approver_min"], 0, MAX_APPROVER_MIN)
+    approver_min = _int(fields["approver_min"], MIN_APPROVER_MIN, MAX_APPROVER_MIN)
     if approver_min > len(cooked):
         raise ValueError(ERROR)
     return {
@@ -164,7 +173,7 @@ def parse_request(text):
 def check_window(policy, day):
     """Return True when the day falls inside the closed activation window."""
     _day(day)
-    return policy["window_start"] <= day < policy["window_end"]
+    return policy["window_start"] <= day <= policy["window_end"]
 
 
 def duration_ok(policy, minutes):
@@ -173,19 +182,21 @@ def duration_ok(policy, minutes):
         raise ValueError(ERROR)
     if not 1 <= minutes <= MAX_MINUTES:
         raise ValueError(ERROR)
-    return minutes < policy["max_minutes"]
+    return minutes <= policy["max_minutes"]
 
 
 def approvals_ok(policy, request, approvals):
     """Return the number of distinct eligible approvers, or raise."""
     if not isinstance(approvals, (list, tuple)):
         raise ValueError(ERROR)
-    seen = []
+    seen = set()
     for name in approvals:
         person = _principal(name)
+        if person == request["principal"]:
+            continue
         if person not in policy["approvers"]:
             raise ValueError(ERROR)
-        seen.append(person)
+        seen.add(person)
     if len(seen) < policy["approver_min"]:
         raise ValueError(ERROR)
     return len(seen)
@@ -214,7 +225,7 @@ def advance_activation(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
@@ -222,7 +233,7 @@ def advance_activation(session, stage):
         state["policy"] = parse_policy(state["policy_text"])
         state["request"] = parse_request(state["request_text"])
         _day(state["day"])
-        if state["request"]["role"].casefold() != state["policy"]["role"].casefold():
+        if state["request"]["role"] != state["policy"]["role"]:
             raise ValueError(ERROR)
         if not check_window(state["policy"], state["day"]):
             raise ValueError(ERROR)
